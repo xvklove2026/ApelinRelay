@@ -10,9 +10,9 @@
 // would take the UI down. Every entry point is wrapped in @try/@catch.
 
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import <os/log.h>
 #ifndef APELIN_RELAY_TESTING
+#import <UIKit/UIKit.h>
 #import <substrate.h>
 #endif
 #include <sys/types.h>
@@ -2251,8 +2251,10 @@ static void RelayHandleConnection(int fd) {
     // fell back to the built-in key, which routed the request to a different
     // quota than the native client used.
     NSString *apiKey = kFallbackKey;
-    NSString *auth = headers[@"authorization"];
-    if (auth.length == 0) auth = headers[@"x-api-key"];
+    // Anthropic clients authenticate with x-api-key. Do not let an unrelated
+    // Authorization header override that key on the Messages endpoint.
+    NSString *auth = isMessages ? headers[@"x-api-key"] : headers[@"authorization"];
+    if (auth.length == 0) auth = isMessages ? headers[@"authorization"] : headers[@"x-api-key"];
     if (auth.length > 0) {
         NSString *trimmed = [auth stringByTrimmingCharactersInSet:
                              [NSCharacterSet whitespaceCharacterSet]];

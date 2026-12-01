@@ -22,6 +22,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test Anthropic Messages translation
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          xcrun --sdk macosx clang -fobjc-arc -O1 -Wall -Wextra \
+            -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter \
+            tools/StreamTimeoutTests.m -framework Foundation -o out/relay-tests
+          out/relay-tests
+
       - name: Compile the dylib (arm64 + arm64e)
         run: |
           set -euo pipefail
@@ -37,7 +46,7 @@ jobs:
             -DAPELIN_BUILD_ID="\"${BUILD_ID}\"" \
             -Ici/include \
             -framework Foundation -framework UIKit \
-            -undefined dynamic_lookup \
+            -Wl,-U,_MSHookMessageEx \
             -install_name /Library/MobileSubstrate/DynamicLibraries/ApelinRelay.dylib \
             -o out/ApelinRelay.dylib \
             Sources/Tweak.m
@@ -98,7 +107,8 @@ jobs:
           tag_name: v${{ github.run_number }}
           name: ApelinRelay build ${{ github.run_number }}
           body: |
-            `ApelinRelay_*_iphoneos-arm64.deb` — arm64 + arm64e, roothide 布局
-            (`/Library/MobileSubstrate/DynamicLibraries/`)。
-            在 iPhone X (A11) 上必须用这一版：之前只含 arm64e，dyld 拒绝加载。
+            `ApelinRelay_*_iphoneos-arm64e.deb` — arm64 + arm64e，roothide 布局。
+            支持 Anthropic `/v1/messages`（流式 / 非流式）和 OpenAI `/v1/chat/completions`。
+            Anthropic Base URL：`http://127.0.0.1:18791`，Key 填有效的 xingchiapi 密钥。
+            发布前运行 Anthropic HTTP 入口、鉴权转发和流式回归测试。
           files: ApelinRelay_*.deb

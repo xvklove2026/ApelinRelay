@@ -57,6 +57,7 @@ static void CompleteText(int fd, NSString *text, BOOL split) {
 @property(nonatomic) BOOL stopping;
 @property(nonatomic, copy) NSString *scenario;
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *requests;
+@property(nonatomic) BOOL sawAnthropicKey;
 @property(nonatomic, strong) dispatch_group_t workers;
 - (instancetype)initWithScenario:(NSString *)scenario;
 - (void)stop;
@@ -108,6 +109,10 @@ static void CompleteText(int fd, NSString *text, BOOL split) {
     if (!request.length || r.location == NSNotFound) return;
     NSData *body = [request subdataWithRange:NSMakeRange(r.location + r.length,
         request.length - r.location - r.length)];
+    NSString *head = [[NSString alloc] initWithData:[request subdataWithRange:NSMakeRange(0, r.location)] encoding:NSUTF8StringEncoding];
+    if ([head rangeOfString:@"Authorization: Bearer ANTHROPIC_FIXTURE" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        @synchronized(self) { self.sawAnthropicKey = YES; }
+    }
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
     NSUInteger index;
     @synchronized(self) { [self.requests addObject:json ?: @{}]; index = self.requests.count; }
@@ -307,6 +312,51 @@ static void RunParallel(void) {
     }
 }
 
+static void RunAnthropicHTTP(BOOL stream) {
+    RelayFixture *fixture = [[RelayFixture alloc] initWithScenario:stream ? @"normal" : @"json"];
+    kUpstreamURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/responses", fixture.port];
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) exit(2);
+    struct timeval timeout = {10, 0};
+    for (int i = 0; i < 2; i++) {
+        int one = 1;
+        setsockopt(pair[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        setsockopt(pair[i], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(pair[i], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    }
+    NSDictionary *incoming = @{@"model": @"fixture-model", @"max_tokens": @128,
+        @"stream": @(stream), @"system": @[@{@"type": @"text", @"text": @"fixture system"}],
+        @"messages": @[@{@"role": @"user", @"content": @[@{@"type": @"text", @"text": @"Reply OK"}]}]};
+    NSData *body = [NSJSONSerialization dataWithJSONObject:incoming options:0 error:NULL];
+    NSString *header = [NSString stringWithFormat:@"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-api-key: ANTHROPIC_FIXTURE\r\nAuthorization: Bearer WRONG_FIXTURE\r\nanthropic-version: 2023-06-01\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n", (unsigned long)body.length];
+    dispatch_group_t worker = dispatch_group_create();
+    int serverFD = pair[0];
+    dispatch_group_async(worker, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool { RelayHandleConnection(serverFD); shutdown(serverFD, SHUT_WR); }
+    });
+    WriteString(pair[1], header); WriteData(pair[1], body);
+    NSMutableData *reply = [NSMutableData data];
+    uint8_t bytes[4096]; ssize_t n;
+    while ((n = recv(pair[1], bytes, sizeof(bytes), 0)) > 0) [reply appendBytes:bytes length:(NSUInteger)n];
+    BOOL finished = dispatch_group_wait(worker, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) == 0;
+    close(pair[0]); close(pair[1]); [fixture stop];
+    NSString *text = [[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding] ?: @"";
+    Check(finished && [text hasPrefix:@"HTTP/1.1 200"], @"anthropic HTTP: Messages endpoint returns success");
+    Check(fixture.sawAnthropicKey, @"anthropic HTTP: x-api-key wins over unrelated Authorization");
+    Check(fixture.requests.count == 1 && [fixture.requests.firstObject[@"model"] isEqual:@"fixture-model"],
+        @"anthropic HTTP: forwards the selected model");
+    if (stream) {
+        Check([text containsString:@"event: message_start\n"] && [text containsString:@"event: message_stop\n"] &&
+              [text containsString:@"text_delta"], @"anthropic HTTP: streams Messages events");
+    } else {
+        NSRange split = [text rangeOfString:@"\r\n\r\n"];
+        NSData *json = split.location == NSNotFound ? nil : [[text substringFromIndex:NSMaxRange(split)] dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *message = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
+        Check([message[@"type"] isEqual:@"message"] && [message[@"stop_reason"] isEqual:@"end_turn"] &&
+              [message[@"content"][0][@"text"] isEqual:@"JSON_OK"], @"anthropic HTTP: returns a non-stream Messages object");
+    }
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSArray *scenarios = argc > 1 ? @[[NSString stringWithUTF8String:argv[1]]] :
@@ -318,7 +368,7 @@ int main(int argc, const char *argv[]) {
             printf("CASE %s attempts=%lu elapsed=%.3fs\n", scenario.UTF8String,
                 (unsigned long)[result[@"attempts"] unsignedIntegerValue], [result[@"seconds"] doubleValue]);
         }
-        if (argc == 1) RunParallel();
+        if (argc == 1) { RunParallel(); RunAnthropicHTTP(NO); RunAnthropicHTTP(YES); }
         printf("RESULT failures=%lu\n", (unsigned long)failures);
     }
     return failures ? 1 : 0;
